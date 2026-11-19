@@ -1,0 +1,118 @@
+---
+# GTM (BIG-IP DNS) iRule lifecycle + mapping to wide IPs.
+#
+# Create/update and attach:
+#   ansible-playbook -i inventory.ini playbooks/gtm_irule.yml \
+#     -e irule_name=gtm_internal_steer -e '{"wideips":["app.example.com"]}' -e wideip_type=a
+#
+# Detach and delete:
+#   ansible-playbook ... -e irule_state=absent -e '{"wideips":["app.example.com"]}'
+#
+# Run against ONE GTM in the sync group - changes replicate automatically when
+# 'gtm global-settings general synchronization' is enabled.
+
+- name: Manage GTM iRule and its wide IP mapping
+  hosts: bigip_gtm
+  gather_facts: false
+  vars:
+    irule_name: gtm_internal_steer
+    irule_partition: Common
+    irule_src: "{{ playbook_dir }}/../../irules/gtm/{{ irule_name }}.tcl"
+    irule_mode: replace             # replace | append (keep existing code, add managed block)
+    irule_block_id: ""              # required for append, e.g. CHG123456_health
+    irule_state: present           # present | absent
+    wideips: []                    # wide IP names (FQDNs)
+    wideip_type: a                 # a | aaaa | cname | mx | naptr | srv
+    wideip_partition: Common
+    irule_position: -1
+    rule_fp: "/{{ irule_partition }}/{{ irule_name }}"
+    wideip_types: [a, aaaa, cname, mx, naptr, srv]
+
+  tasks:
+    # ------------------------------------------------------------- CREATE / UPDATE
+    - name: Create or update iRule (replace | append)
+      ansible.builtin.include_tasks: tasks/irule_upsert.yml
+      vars:
+        irule_module: gtm
+      when: irule_state == 'present'
+
+    # ------------------------------------------------------------- READ current mapping
+    - name: Read current iRules on each wide IP
+      ansible.builtin.uri:
+        url: "{{ f5_rest }}/gtm/wideip/{{ wideip_type }}/~{{ wideip_partition }}~{{ item }}?$select=fullPath,rules,poolLbMode"
+        url_username: "{{ f5_user }}"
+        url_password: "{{ f5_password }}"
+        force_basic_auth: true
+        validate_certs: "{{ f5_validate_certs }}"
+        return_content: true
+      loop: "{{ wideips }}"
+      register: wip_reads
+
+    # ------------------------------------------------------------- MAP
+    - name: Attach / detach iRule on wide IP
+      vars:
+        current: "{{ item.json.rules | default([]) }}"
+        pos: "{{ (irule_position | int < 0) | ternary(current | length, irule_position | int) }}"
+        attached: >-
+          {{ current if rule_fp in current
+             else (current[:pos | int] + [rule_fp] + current[pos | int:]) }}
+        detached: "{{ current | reject('equalto', rule_fp) | list }}"
+        desired: "{{ (irule_state == 'present') | ternary(attached, detached) }}"
+      f5networks.f5_modules.bigip_gtm_wide_ip:
+        provider: "{{ provider }}"
+        name: "{{ item.item }}"
+        type: "{{ wideip_type }}"
+        partition: "{{ wideip_partition }}"
+        # pool_lb_method deliberately omitted: it is optional, and REST allows
+        # 'random' which the module's choices (round-robin|ratio|topology|
+        # global-availability) reject. Omitting it leaves the LB mode untouched.
+        irules: "{{ (desired | length > 0) | ternary(desired, ['']) }}"
+        state: present
+      loop: "{{ wip_reads.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: (irule_state == 'present' and rule_fp not in (item.json.rules | default([])))
+            or (irule_state == 'absent' and rule_fp in (item.json.rules | default([])))
+      register: map_result
+
+    # ------------------------------------------------------------- SAFE DELETE
+    - name: Collect all wide IPs of every type
+      ansible.builtin.uri:
+        url: "{{ f5_rest }}/gtm/wideip/{{ item }}?$select=fullPath,rules"
+        url_username: "{{ f5_user }}"
+        url_password: "{{ f5_password }}"
+        force_basic_auth: true
+        validate_certs: "{{ f5_validate_certs }}"
+        return_content: true
+      loop: "{{ wideip_types }}"
+      register: all_wips
+      when: irule_state == 'absent'
+
+    - name: Refuse delete if still referenced
+      ansible.builtin.assert:
+        that: still_used | length == 0
+        fail_msg: "{{ rule_fp }} still attached to {{ still_used }}"
+      vars:
+        still_used: >-
+          {{ all_wips.results | map(attribute='json') | map(attribute='items', default=[])
+             | flatten | selectattr('rules', 'defined')
+             | selectattr('rules', 'contains', rule_fp)
+             | map(attribute='fullPath') | list }}
+      when: irule_state == 'absent'
+
+    - name: Delete GTM iRule
+      f5networks.f5_modules.bigip_irule:
+        provider: "{{ provider }}"
+        module: gtm
+        name: "{{ irule_name }}"
+        partition: "{{ irule_partition }}"
+        state: absent
+      when: irule_state == 'absent'
+      register: delete_result
+
+    # ------------------------------------------------------------- PERSIST
+    - name: Save running config
+      f5networks.f5_modules.bigip_config:
+        provider: "{{ provider }}"
+        save: true
+      when: (irule_result | default({})) is changed or (map_result | default({})) is changed or (delete_result | default({})) is changed

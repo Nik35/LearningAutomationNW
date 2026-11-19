@@ -1,0 +1,48 @@
+---
+# Read-only inventory: every LTM/GTM iRule and where it is attached.
+#   ansible-playbook -i inventory.ini playbooks/irule_report.yml
+- name: iRule inventory and mapping report
+  hosts: bigip_ltm:bigip_gtm
+  gather_facts: false
+  vars:
+    module: "{{ 'gtm' if inventory_hostname in groups['bigip_gtm'] else 'ltm' }}"
+    uri_common: &uri_common
+      url_username: "{{ f5_user }}"
+      url_password: "{{ f5_password }}"
+      force_basic_auth: true
+      validate_certs: "{{ f5_validate_certs }}"
+      return_content: true
+  tasks:
+    - name: List iRules
+      ansible.builtin.uri:
+        <<: *uri_common
+        url: "{{ f5_rest }}/{{ module }}/rule?$select=fullPath"
+      register: rules
+
+    - name: LTM - virtual -> iRules
+      ansible.builtin.uri:
+        <<: *uri_common
+        url: "{{ f5_rest }}/ltm/virtual?$select=fullPath,rules"
+      register: ltm_map
+      when: module == 'ltm'
+
+    - name: GTM - wide IP -> iRules (all record types)
+      ansible.builtin.uri:
+        <<: *uri_common
+        url: "{{ f5_rest }}/gtm/wideip/{{ item }}?$select=fullPath,rules"
+      loop: [a, aaaa, cname, mx, naptr, srv]
+      register: gtm_map
+      when: module == 'gtm'
+
+    - name: Report
+      vars:
+        objects: >-
+          {{ (ltm_map.json['items'] | default([])) if module == 'ltm'
+             else (gtm_map.results | map(attribute='json') | map(attribute='items', default=[]) | flatten) }}
+      ansible.builtin.debug:
+        msg:
+          irules: "{{ rules.json['items'] | default([]) | map(attribute='fullPath') | list }}"
+          mapping: "{{ objects | selectattr('rules', 'defined') | items2dict(key_name='fullPath', value_name='rules') }}"
+          unused: >-
+            {{ rules.json['items'] | default([]) | map(attribute='fullPath')
+               | difference(objects | selectattr('rules', 'defined') | map(attribute='rules') | flatten) }}

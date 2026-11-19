@@ -1,0 +1,4 @@
+collections:
+  - name: f5networks.f5_modules
+    version: ">=1.28.0"
+  - name: ansible.utils

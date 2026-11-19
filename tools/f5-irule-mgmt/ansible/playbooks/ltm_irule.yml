@@ -1,0 +1,123 @@
+---
+# LTM iRule lifecycle + mapping to virtual servers.
+#
+# Create/update and attach:
+#   ansible-playbook -i inventory.ini playbooks/ltm_irule.yml \
+#     -e irule_name=irule_health_respond -e '{"vs_names":["vs_app_https"]}'
+#
+# Detach from the listed virtuals and delete the iRule:
+#   ansible-playbook ... -e irule_state=absent -e '{"vs_names":["vs_app_https"]}'
+#
+# Options: -e irule_position=0 (put first), -e sync_device_group=dg_ltm_ha
+
+- name: Manage LTM iRule and its virtual server mapping
+  hosts: bigip_ltm
+  gather_facts: false
+  vars:
+    irule_name: irule_health_respond
+    irule_partition: Common
+    irule_src: "{{ playbook_dir }}/../../irules/ltm/{{ irule_name }}.tcl"
+    irule_mode: replace             # replace | append (keep existing code, add managed block)
+    irule_block_id: ""              # required for append, e.g. CHG123456_health
+    irule_state: present            # present | absent
+    vs_names: []                    # virtuals to attach to / detach from
+    vs_partition: Common
+    irule_position: -1              # -1 = append; 0 = first; n = index
+    sync_device_group: ""           # set to config-sync the HA pair
+    rule_fp: "/{{ irule_partition }}/{{ irule_name }}"
+
+  tasks:
+    # ------------------------------------------------------------- CREATE / UPDATE
+    - name: Create or update iRule (replace | append)
+      ansible.builtin.include_tasks: tasks/irule_upsert.yml
+      vars:
+        irule_module: ltm
+      when: irule_state == 'present'
+
+    # ------------------------------------------------------------- READ current mapping
+    - name: Read current iRule list on each virtual
+      ansible.builtin.uri:
+        url: "{{ f5_rest }}/ltm/virtual/~{{ vs_partition }}~{{ item }}?$select=fullPath,rules"
+        method: GET
+        url_username: "{{ f5_user }}"
+        url_password: "{{ f5_password }}"
+        force_basic_auth: true
+        validate_certs: "{{ f5_validate_certs }}"
+        return_content: true
+      loop: "{{ vs_names }}"
+      register: vs_reads
+      no_log: false
+
+    # ------------------------------------------------------------- MAP (attach/detach, order-preserving)
+    - name: Attach / detach iRule on virtual server
+      vars:
+        current: "{{ item.json.rules | default([]) }}"
+        pos: "{{ (irule_position | int < 0) | ternary(current | length, irule_position | int) }}"
+        attached: >-
+          {{ current if rule_fp in current
+             else (current[:pos | int] + [rule_fp] + current[pos | int:]) }}
+        detached: "{{ current | reject('equalto', rule_fp) | list }}"
+        desired: "{{ (irule_state == 'present') | ternary(attached, detached) }}"
+      f5networks.f5_modules.bigip_virtual_server:
+        provider: "{{ provider }}"
+        name: "{{ item.item }}"
+        partition: "{{ vs_partition }}"
+        # bigip_virtual_server REPLACES the whole list; '' clears all iRules
+        irules: "{{ (desired | length > 0) | ternary(desired, ['']) }}"
+        state: present
+      loop: "{{ vs_reads.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: (irule_state == 'present' and rule_fp not in (item.json.rules | default([])))
+            or (irule_state == 'absent' and rule_fp in (item.json.rules | default([])))
+      register: map_result
+
+    # ------------------------------------------------------------- SAFE DELETE
+    - name: Find any other virtual still using the iRule
+      ansible.builtin.uri:
+        url: "{{ f5_rest }}/ltm/virtual?$select=fullPath,rules"
+        url_username: "{{ f5_user }}"
+        url_password: "{{ f5_password }}"
+        force_basic_auth: true
+        validate_certs: "{{ f5_validate_certs }}"
+        return_content: true
+      register: all_vs
+      when: irule_state == 'absent'
+
+    - name: Refuse delete if still referenced
+      ansible.builtin.assert:
+        that: still_used | length == 0
+        fail_msg: "{{ rule_fp }} still attached to {{ still_used }} - add them to vs_names"
+      vars:
+        still_used: >-
+          {{ all_vs.json['items'] | default([])
+             | selectattr('rules', 'defined')
+             | selectattr('rules', 'contains', rule_fp)
+             | map(attribute='fullPath') | list }}
+      when: irule_state == 'absent'
+
+    - name: Delete iRule
+      f5networks.f5_modules.bigip_irule:
+        provider: "{{ provider }}"
+        module: ltm
+        name: "{{ irule_name }}"
+        partition: "{{ irule_partition }}"
+        state: absent
+      when: irule_state == 'absent'
+      register: delete_result
+
+    # ------------------------------------------------------------- PERSIST
+    - name: Save running config
+      f5networks.f5_modules.bigip_config:
+        provider: "{{ provider }}"
+        save: true
+      when: (irule_result | default({})) is changed or (map_result | default({})) is changed or (delete_result | default({})) is changed
+
+    - name: Config-sync to device group
+      f5networks.f5_modules.bigip_configsync_action:
+        provider: "{{ provider }}"
+        device_group: "{{ sync_device_group }}"
+        sync_device_to_group: true
+      when:
+        - sync_device_group | length > 0
+        - (irule_result | default({})) is changed or (map_result | default({})) is changed or (delete_result | default({})) is changed

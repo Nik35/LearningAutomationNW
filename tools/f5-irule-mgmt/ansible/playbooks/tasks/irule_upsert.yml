@@ -1,0 +1,66 @@
+---
+# Shared create/update for LTM and GTM iRules, with replace or append mode.
+#
+# Inputs:
+#   irule_module     ltm | gtm
+#   irule_name, irule_partition
+#   irule_src        path to .tcl on the Ansible controller
+#   irule_mode       replace (default) | append
+#   irule_block_id   required for append; identifies the managed block
+#
+# append behaviour (same markers as the Python client):
+#   - iRule absent           -> created containing only the managed block
+#   - block already present  -> only that block is replaced (idempotent re-run)
+#   - block not present      -> existing code kept, block appended at the end
+#   BIG-IP compiles the merged body; invalid Tcl fails the task (HTTP 400) and nothing changes.
+
+- name: Validate append inputs
+  ansible.builtin.assert:
+    that: irule_block_id | default('') | length > 0
+    fail_msg: "irule_mode=append needs -e irule_block_id=<id>"
+  when: irule_mode | default('replace') == 'append'
+
+- name: Read existing iRule (404 = does not exist)
+  ansible.builtin.uri:
+    url: "{{ f5_rest }}/{{ irule_module }}/rule/~{{ irule_partition }}~{{ irule_name }}"
+    url_username: "{{ f5_user }}"
+    url_password: "{{ f5_password }}"
+    force_basic_auth: true
+    validate_certs: "{{ f5_validate_certs }}"
+    return_content: true
+    status_code: [200, 404]
+  register: irule_current
+  when: irule_mode | default('replace') == 'append'
+
+- name: Build desired iRule body
+  vars:
+    snippet: "{{ lookup('ansible.builtin.file', irule_src) | trim }}"
+    mark_begin: "# BEGIN MANAGED BLOCK: {{ irule_block_id | default('') }}"
+    mark_end: "# END MANAGED BLOCK: {{ irule_block_id | default('') }}"
+    block: "{{ mark_begin }}\n{{ snippet }}\n{{ mark_end }}"
+    existing: >-
+      {{ (irule_current.status | default(404) == 200)
+         | ternary(irule_current.json.apiAnonymous | default(''), '') }}
+  ansible.builtin.set_fact:
+    irule_content: |-
+      {%- if irule_mode | default('replace') == 'replace' -%}
+      {{ snippet }}
+      {%- elif existing | trim == '' -%}
+      {{ block }}
+      {%- elif mark_begin in existing and mark_end in existing -%}
+      {{ existing.split(mark_begin, 1)[0] }}{{ block }}{{ existing.split(mark_begin, 1)[1].split(mark_end, 1)[1] }}
+      {%- else -%}
+      {{ existing | regex_replace('\s+$', '') }}
+
+      {{ block }}
+      {%- endif -%}
+
+- name: Create or update iRule ({{ irule_mode | default('replace') }} mode)
+  f5networks.f5_modules.bigip_irule:
+    provider: "{{ provider }}"
+    module: "{{ irule_module }}"
+    name: "{{ irule_name }}"
+    partition: "{{ irule_partition }}"
+    content: "{{ irule_content }}"
+    state: present
+  register: irule_result

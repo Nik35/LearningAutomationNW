@@ -1,0 +1,15 @@
+# Keep the password in Ansible Vault / AAP credential, never in plain text.
+f5_user: "{{ vault_f5_user }}"
+f5_password: "{{ vault_f5_password }}"
+f5_validate_certs: true
+
+provider:
+  server: "{{ ansible_host }}"
+  server_port: 443
+  user: "{{ f5_user }}"
+  password: "{{ f5_password }}"
+  validate_certs: "{{ f5_validate_certs }}"
+  transport: rest
+
+# Used by ansible.builtin.uri for reads the F5 modules don't expose cleanly
+f5_rest: "https://{{ ansible_host }}/mgmt/tm"
